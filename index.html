@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Baby Monitor">
+<meta name="theme-color" content="#0b0f17">
+<title>Baby Monitor</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:#0b0f17; color:#e8ecf4;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  .screen { min-height:100%; padding:calc(env(safe-area-inset-top) + 16px) 16px calc(env(safe-area-inset-bottom) + 16px); }
+  [hidden] { display:none !important; }
+  h1 { font-size:26px; margin:8px 0 4px; }
+  p.sub { color:#8b95a7; margin:0 0 20px; font-size:14px; }
+  label { display:block; font-size:13px; color:#8b95a7; margin:14px 0 6px; }
+  input { width:100%; padding:14px; font-size:18px; border-radius:12px; border:1px solid #273042;
+    background:#131a26; color:#fff; letter-spacing:1px; }
+  button { width:100%; padding:16px; margin-top:12px; font-size:17px; font-weight:600; border:0;
+    border-radius:14px; background:#243049; color:#fff; }
+  button.primary { background:#3b6cff; }
+  button.danger { background:#5a2330; }
+  .row { display:flex; gap:10px; } .row button { flex:1; }
+  .stage { position:relative; width:100%; border-radius:16px; overflow:hidden; background:#000;
+    aspect-ratio: 4 / 3; border:3px solid transparent; transition:border-color .2s; }
+  .stage.loud { border-color:#ffb020; }
+  video { width:100%; height:100%; object-fit:contain; background:#000; display:block; }
+  .badge { position:absolute; top:10px; left:10px; padding:6px 10px; border-radius:999px;
+    background:rgba(0,0,0,.6); font-size:13px; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#888; margin-right:6px; }
+  .dot.live { background:#2ecc71; } .dot.wait { background:#f1c40f; } .dot.err { background:#e74c3c; }
+  .meter { height:8px; background:#1b2332; border-radius:4px; margin-top:12px; overflow:hidden; }
+  .meter > div { height:100%; width:0; background:linear-gradient(90deg,#2ecc71,#f1c40f,#e74c3c); transition:width .1s; }
+  .info { font-size:13px; color:#8b95a7; margin-top:10px; line-height:1.5; }
+  #dim { position:fixed; inset:0; background:#000; z-index:50; display:flex; align-items:flex-end;
+    justify-content:center; padding-bottom:40px; color:#222; font-size:13px; }
+</style>
+</head>
+<body>
+
+<!-- HOME -->
+<div id="home" class="screen">
+  <h1>👶 Baby Monitor</h1>
+  <p class="sub">Use the same room code and PIN on both devices.</p>
+  <label>Room code (keep it private)</label>
+  <input id="room" autocapitalize="off" autocomplete="off" spellcheck="false">
+  <label>PIN</label>
+  <input id="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="e.g. 4 to 8 digits">
+  <button id="btnCam" class="primary">📷 Use this device as the camera</button>
+  <button id="btnView">👀 Watch from this device</button>
+  <p class="info">Tip: in Safari, tap Share → Add to Home Screen to open it like an app.</p>
+</div>
+
+<!-- CAMERA -->
+<div id="cam" class="screen" hidden>
+  <div class="stage"><video id="camVideo" playsinline autoplay muted></video>
+    <div class="badge"><span id="camDot" class="dot wait"></span><span id="camStatus">Starting…</span></div>
+  </div>
+  <div class="info">Viewers connected: <b id="viewerCount">0</b></div>
+  <div class="row">
+    <button id="btnFlip">🔄 Flip camera</button>
+    <button id="btnDim">🌙 Dim screen</button>
+  </div>
+  <button id="btnCamStop" class="danger">Stop</button>
+  <p class="info">Keep this device plugged in, with Safari open on this page. If the screen locks, the camera stops.</p>
+</div>
+<div id="dim" hidden>Tap anywhere to wake</div>
+
+<!-- VIEWER -->
+<div id="view" class="screen" hidden>
+  <div class="stage" id="viewStage"><video id="viewVideo" playsinline autoplay muted></video>
+    <div class="badge"><span id="viewDot" class="dot wait"></span><span id="viewStatus">Connecting…</span></div>
+  </div>
+  <div class="meter"><div id="meterBar"></div></div>
+  <div class="row">
+    <button id="btnSound" class="primary">🔊 Tap for sound</button>
+    <button id="btnFull">⛶ Full screen</button>
+  </div>
+  <button id="btnViewStop" class="danger">Stop</button>
+  <p class="info">The frame turns orange when the camera picks up sound (crying, movement).</p>
+</div>
+
+<script>
+// ---------- settings ----------
+const PREFIX = 'babymon-v1-';
+// Works on the same Wi-Fi with STUN alone. To watch over mobile data / from outside
+// the house reliably, add a TURN server here (e.g. a free Metered.ca or Cloudflare TURN account).
+const ICE = { iceServers: [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:global.stun.twilio.com:3478' }
+  // , { urls: 'turn:YOUR_TURN_HOST:443?transport=tcp', username: 'USER', credential: 'PASS' }
+]};
+const LOUD_THRESHOLD = 0.12; // 0..1, lower = more sensitive
+
+// ---------- helpers ----------
+const $ = id => document.getElementById(id);
+const show = id => ['home','cam','view'].forEach(s => $(s).hidden = s !== id);
+const randCode = () => Array.from(crypto.getRandomValues(new Uint8Array(6)))
+  .map(b => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
+function setStatus(which, text, state) { $(which+'Status').textContent = text; $(which+'Dot').className = 'dot ' + state; }
+
+$('room').value = localStorage.getItem('bm_room') || randCode();
+$('pin').value  = localStorage.getItem('bm_pin')  || '';
+
+let mode = null, peer = null, wakeLock = null;
+
+async function keepAwake() {
+  try { if ('wakeLock' in navigator) { wakeLock = await navigator.wakeLock.request('screen'); } } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && mode) keepAwake();
+});
+
+function readForm() {
+  const room = $('room').value.trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
+  const pin = $('pin').value.trim();
+  if (room.length < 5) { alert('Room code must be at least 5 letters/numbers.'); return null; }
+  if (pin.length < 4) { alert('Please set a PIN of at least 4 characters.'); return null; }
+  localStorage.setItem('bm_room', room); localStorage.setItem('bm_pin', pin);
+  return { room, pin };
+}
+
+// ================= CAMERA =================
+let localStream = null, facing = 'environment';
+const calls = new Set();
+
+async function openCamera() {
+  const old = localStream;
+  localStream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } },
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true }
+  });
+  $('camVideo').srcObject = localStream;
+  // swap the new tracks into calls that are already running
+  for (const c of calls) {
+    c.peerConnection?.getSenders().forEach(s => {
+      const t = localStream.getTracks().find(x => s.track && x.kind === s.track.kind);
+      if (t) s.replaceTrack(t);
+    });
+  }
+  old?.getTracks().forEach(t => t.stop());
+}
+
+function updateCount() { $('viewerCount').textContent = calls.size;
+  if (peer && !peer.disconnected) setStatus('cam', calls.size ? 'Live' : 'Waiting for viewer…', calls.size ? 'live' : 'wait'); }
+
+function startCameraPeer(room, pin) {
+  peer = new Peer(PREFIX + room, { config: ICE, debug: 1 });
+  peer.on('open', () => setStatus('cam', 'Waiting for viewer…', 'wait'));
+  peer.on('connection', conn => {
+    let call = null;
+    conn.on('data', msg => {
+      if (!msg || msg.pin !== pin) { conn.send({ err: 'Wrong PIN' }); setTimeout(() => conn.close(), 500); return; }
+      if (call) return;
+      conn.send({ ok: true });
+      call = peer.call(conn.peer, localStream);
+      calls.add(call); updateCount();
+      const end = () => { if (calls.delete(call)) updateCount(); };
+      call.on('close', end); call.on('error', end);
+      const pc = call.peerConnection;
+      if (pc) pc.addEventListener('iceconnectionstatechange', () => {
+        if (['failed','closed'].includes(pc.iceConnectionState)) { end(); conn.close(); }
+      });
+    });
+    conn.on('close', () => { if (call) { call.close(); if (calls.delete(call)) updateCount(); } });
+  });
+  peer.on('disconnected', () => {
+    setStatus('cam', 'Reconnecting…', 'wait');
+    setTimeout(() => { if (peer && !peer.destroyed) peer.reconnect(); }, 2000);
+  });
+  peer.on('error', e => {
+    if (e.type === 'unavailable-id') {
+      setStatus('cam', 'Room code in use — retrying…', 'err');
+    } else {
+      setStatus('cam', 'Problem: ' + e.type + ' — retrying…', 'err');
+    }
+    if (['unavailable-id','network','server-error','socket-error','socket-closed'].includes(e.type)) {
+      const r = room, p = pin;
+      peer.destroy();
+      setTimeout(() => { if (mode === 'cam') startCameraPeer(r, p); }, 5000);
+    }
+  });
+}
+
+$('btnCam').onclick = async () => {
+  const f = readForm(); if (!f) return;
+  mode = 'cam'; show('cam'); setStatus('cam', 'Starting camera…', 'wait');
+  try { await openCamera(); }
+  catch (e) { setStatus('cam', 'Camera/mic blocked. Allow access in Safari settings.', 'err'); return; }
+  keepAwake();
+  startCameraPeer(f.room, f.pin);
+};
+$('btnFlip').onclick = async () => {
+  facing = facing === 'environment' ? 'user' : 'environment';
+  try { await openCamera(); } catch (e) { alert('Could not switch camera'); }
+};
+$('btnDim').onclick = () => { $('dim').hidden = false; };
+$('dim').onclick = () => { $('dim').hidden = true; };
+
+// ================= VIEWER =================
+let dataConn = null, retryTimer = null, stopRetry = false, audioCtx = null, meterRAF = null, remoteStream = null;
+
+function viewerConnect(room, pin) {
+  if (!peer || peer.destroyed || peer.disconnected) return;
+  try { dataConn?.close(); } catch (e) {}
+  setStatus('view', 'Connecting to camera…', 'wait');
+  const conn = peer.connect(PREFIX + room, { reliable: true });
+  dataConn = conn;
+  conn.on('open', () => conn.send({ pin }));
+  conn.on('data', m => { if (m && m.err) { stopRetry = true; setStatus('view', m.err + ' — go back and check the PIN', 'err'); } });
+  conn.on('close', () => { if (conn === dataConn) lost(room, pin); });
+}
+
+function lost(room, pin) {
+  if (stopRetry || mode !== 'view') return;
+  setStatus('view', 'Camera offline — retrying…', 'wait');
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => viewerConnect(room, pin), 3000);
+}
+
+function startViewerPeer(room, pin) {
+  peer = new Peer({ config: ICE, debug: 1 });
+  peer.on('open', () => viewerConnect(room, pin));
+  peer.on('call', call => {
+    call.answer(); // receive only
+    call.on('stream', s => {
+      remoteStream = s;
+      const v = $('viewVideo'); v.srcObject = s; v.play().catch(() => {});
+      setStatus('view', 'Live', 'live');
+      if (audioCtx) startMeter(s);
+    });
+    call.on('close', () => lost(room, pin));
+    const pc = call.peerConnection;
+    if (pc) pc.addEventListener('iceconnectionstatechange', () => {
+      if (['failed','disconnected'].includes(pc.iceConnectionState)) lost(room, pin);
+    });
+  });
+  peer.on('disconnected', () => setTimeout(() => { if (peer && !peer.destroyed) peer.reconnect(); }, 2000));
+  peer.on('error', e => {
+    if (e.type === 'peer-unavailable') lost(room, pin);
+    else if (['network','server-error','socket-error','socket-closed'].includes(e.type)) {
+      setStatus('view', 'Network problem — retrying…', 'err');
+      peer.destroy();
+      setTimeout(() => { if (mode === 'view') startViewerPeer(room, pin); }, 5000);
+    }
+  });
+}
+
+function startMeter(stream) {
+  if (!stream.getAudioTracks().length) return;
+  cancelAnimationFrame(meterRAF);
+  const src = audioCtx.createMediaStreamSource(stream);
+  const an = audioCtx.createAnalyser(); an.fftSize = 512; src.connect(an);
+  const buf = new Uint8Array(an.fftSize);
+  const tick = () => {
+    an.getByteTimeDomainData(buf);
+    let sum = 0; for (const b of buf) { const x = (b - 128) / 128; sum += x * x; }
+    const lvl = Math.min(1, Math.sqrt(sum / buf.length) * 3);
+    $('meterBar').style.width = (lvl * 100).toFixed(0) + '%';
+    $('viewStage').classList.toggle('loud', lvl > LOUD_THRESHOLD);
+    meterRAF = requestAnimationFrame(tick);
+  };
+  tick();
+}
+
+$('btnView').onclick = () => {
+  const f = readForm(); if (!f) return;
+  mode = 'view'; stopRetry = false; show('view');
+  keepAwake();
+  startViewerPeer(f.room, f.pin);
+};
+$('btnSound').onclick = async () => {
+  const v = $('viewVideo'); v.muted = !v.muted; v.play().catch(() => {});
+  $('btnSound').textContent = v.muted ? '🔊 Tap for sound' : '🔇 Mute';
+  if (!audioCtx) { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+  await audioCtx.resume();
+  if (remoteStream) startMeter(remoteStream);
+};
+$('btnFull').onclick = () => {
+  const v = $('viewVideo');
+  if (v.webkitEnterFullscreen) v.webkitEnterFullscreen(); else v.requestFullscreen?.();
+};
+
+// ================= STOP =================
+function stopAll() {
+  mode = null; stopRetry = true; clearTimeout(retryTimer); cancelAnimationFrame(meterRAF);
+  calls.forEach(c => c.close()); calls.clear();
+  try { dataConn?.close(); } catch (e) {}
+  peer?.destroy(); peer = null;
+  localStream?.getTracks().forEach(t => t.stop()); localStream = null;
+  $('camVideo').srcObject = null; $('viewVideo').srcObject = null;
+  wakeLock?.release?.(); wakeLock = null;
+  show('home');
+}
+$('btnCamStop').onclick = stopAll;
+$('btnViewStop').onclick = stopAll;
+</script>
+</body>
+</html>
